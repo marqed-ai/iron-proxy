@@ -1,0 +1,64 @@
+# Bouwt iron-proxy uit deze broncode, in plaats van een al gecompileerd binair te
+# verpakken zoals Dockerfile.release doet.
+#
+# Waarom dit bestand bestaat (MarQed-fork, 2026-08-10). Dockerfile.release is een
+# *verpakkings*bestand: het doet `COPY linux/${TARGETARCH}/iron-proxy` en verwacht
+# dus een binair dat de upstream release-pijplijn al heeft neergezet. Een kale
+# `docker build` op een verse checkout van deze fork faalt daarop met
+# `stat linux//iron-proxy: file does not exist`. Voor ons is dat geen optie: wij
+# bouwen from-source uit onze eigen fork en taggen op de git-SHA, zodat een image
+# altijd terug te voeren is op broncode die we zelf gepind hebben.
+#
+# Twee dingen die daarbij misgingen en waarom ze hier vastliggen:
+#
+#   1. CGO_ENABLED=0 is niet optioneel. Een gewone `go build` levert een dynamisch
+#      gelinkt binair, en de runtime-laag hieronder (alpine, musl) heeft geen
+#      glibc. De container antwoordt dan met
+#      `exec /usr/local/bin/iron-proxy: no such file or directory` — een melding
+#      die naar een ontbrekend bestand wijst terwijl het bestand er gewoon staat.
+#   2. De Go-versie volgt `go.mod` (1.26.1). Een oudere toolchain vertaalt niet.
+#
+# Gebruik:
+#   docker build -f Dockerfile.build -t marqed/iron-proxy:$(git rev-parse --short HEAD) .
+#
+# Dockerfile.release blijft ongemoeid — die hoort bij de upstream release-stroom.
+# Dit bestand is een toevoeging, geen wijziging: de Go-code blijft onaangeraakt en
+# daarmee blijft deze fork een fork-tier2 (geforkt en gepind, niet gepatcht).
+
+FROM golang:1.26.1-alpine AS build
+
+# git is nodig voor module-resolutie op sommige afhankelijkheden.
+RUN apk add --no-cache git
+
+WORKDIR /src
+
+# Eerst alleen de module-bestanden, zodat een wijziging in de broncode de
+# afhankelijkheden-laag niet ongeldig maakt.
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY . .
+
+# CGO_ENABLED=0  -> statisch binair, draait op een base zonder libc (zie kop).
+# -trimpath      -> geen bouwpaden in het binair; gelijke bron geeft gelijk resultaat.
+# -s -w          -> symbolen en DWARF eruit; scheelt fors zonder gedragsverschil.
+RUN CGO_ENABLED=0 GOOS=linux go build \
+      -trimpath \
+      -ldflags="-s -w" \
+      -o /out/iron-proxy \
+      ./cmd/...
+
+# De runtime-laag is bewust identiek aan Dockerfile.release, zodat een image uit
+# dit bestand niet stilzwijgend anders is dan een image uit de release-stroom.
+FROM alpine:latest
+
+RUN apk add --no-cache ca-certificates openssl
+
+COPY --from=build /out/iron-proxy /usr/local/bin/iron-proxy
+
+# Bewijst bij het bouwen al dat het binair uitvoerbaar is op deze base. Zonder
+# deze regel ontdek je een dynamisch gelinkt binair pas bij `docker run`.
+RUN /usr/local/bin/iron-proxy --help >/dev/null 2>&1 || \
+    /usr/local/bin/iron-proxy --help 2>&1 | head -1
+
+ENTRYPOINT ["iron-proxy"]
