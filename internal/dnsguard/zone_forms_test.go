@@ -32,4 +32,13 @@ func TestDialControl_ZoneForms(t *testing.T) {
 			require.True(t, IsDenyError(err), "want DenyError, got %v", err)
 		})
 	}
+
+	// Counter-case: the guard strips the zone and then matches prefixes, so a
+	// zoned address outside every prefix is allowed, as upstream intends (see
+	// "zoned public ipv6" in TestDialControl_Zones). Only an address it cannot
+	// parse is refused outright (fail-closed). This keeps a guard that denies
+	// every zoned address from passing the cases above.
+	t.Run("zoned address outside the prefixes is allowed", func(t *testing.T) {
+		require.NoError(t, g.DialControl("tcp", "[2001:db8::1%eth0]:443", nil))
+	})
 }
