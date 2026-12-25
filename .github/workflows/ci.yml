@@ -27,6 +27,9 @@ jobs:
         if: always()
 
   integration-test:
+    # Fork-only: this job needs the upstream 1Password Connect and cloud secrets, which a fork does not have.
+    # It runs in the upstream repository only; in a fork it is skipped instead of failing.
+    if: github.repository == 'ironsh/iron-proxy'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
