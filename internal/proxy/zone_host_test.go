@@ -77,8 +77,8 @@ func TestRequestValidation_RejectsZonedHost(t *testing.T) {
 		return al
 	}
 
-	// warnAllowlist mirrors the mq-infra aos-egress config: warn mode, no
-	// domains, so every request is annotated and let through.
+	// warnAllowlist is a log-only setup: warn mode, no domains, so every
+	// request is annotated and let through.
 	warnAllowlist := func(t *testing.T) transform.Transformer {
 		t.Helper()
 		var node yaml.Node

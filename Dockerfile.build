@@ -1,7 +1,7 @@
 # Bouwt iron-proxy uit deze broncode, in plaats van een al gecompileerd binair te
 # verpakken zoals Dockerfile.release doet.
 #
-# Waarom dit bestand bestaat (MarQed-fork, 2026-08-10). Dockerfile.release is een
+# Waarom dit bestand bestaat (deze fork, 2026-08-10). Dockerfile.release is een
 # *verpakkings*bestand: het doet `COPY linux/${TARGETARCH}/iron-proxy` en verwacht
 # dus een binair dat de upstream release-pijplijn al heeft neergezet. Een kale
 # `docker build` op een verse checkout van deze fork faalt daarop met
@@ -18,12 +18,12 @@
 #      die naar een ontbrekend bestand wijst terwijl het bestand er gewoon staat.
 #   2. De Go-versie volgt `go.mod` (1.27.3). Een oudere toolchain vertaalt niet.
 #
-# Beide base-images staan op tag én digest (index-digest, multi-arch), zodat dezelfde
-# git-SHA op een andere dag niet stil een andere base krijgt. `apk add` pint geen
-# pakketversies; dat is aanvaard (review Fable r1 M3, lead AOS 25-12).
+# Beide base-images staan op tag én digest (index-digest, multi-arch) voor
+# reproduceerbare builds: dezelfde git-SHA krijgt op een andere dag niet stil een
+# andere base. `apk add` pint bewust geen pakketversies.
 #
 # Gebruik:
-#   docker build -f Dockerfile.build -t marqed/iron-proxy:$(git rev-parse --short HEAD) .
+#   docker build -f Dockerfile.build -t iron-proxy:$(git rev-parse --short HEAD) .
 #
 # Bouw vanuit een schone checkout: `.dockerignore` houdt `.git` en bijzaken buiten de
 # context, maar niet-gecommitte `.go`-bestanden in de werkmap gaan wél mee.
@@ -74,7 +74,7 @@ COPY --from=build /out/iron-proxy /usr/local/bin/iron-proxy
 RUN /usr/local/bin/iron-proxy --help >/dev/null
 
 # Niet-root. De standaardpoorten van iron-proxy (:53, :80, :443) liggen onder 1024;
-# B2 regelt dat bij de uitrol (NET_BIND_SERVICE of een poort vanaf 1024).
+# de uitrol regelt dat (NET_BIND_SERVICE of een poort vanaf 1024).
 USER 65532:65532
 
 # Het image start altijd met --config naar een vast pad. Het pad staat in ENTRYPOINT
