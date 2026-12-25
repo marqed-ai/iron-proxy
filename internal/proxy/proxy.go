@@ -548,7 +548,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	// Wrap request body for lazy buffering by transforms.
 	origReqBody := transform.NewBufferedBody(r.Body, bodyLimits.MaxRequestBodyBytes)
 	r.Body = origReqBody
-	defer origReqBody.Close()
+	defer func() { _ = origReqBody.Close() }()
 
 	// Run request transforms
 	rejectResp, err := pl.ProcessRequest(r.Context(), tctx, r, &result.RequestTransforms)
