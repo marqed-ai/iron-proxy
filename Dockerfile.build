@@ -1,7 +1,7 @@
 # Bouwt iron-proxy uit deze broncode, in plaats van een al gecompileerd binair te
 # verpakken zoals Dockerfile.release doet.
 #
-# Waarom dit bestand bestaat (MarQed-fork, 2026-08-10). Dockerfile.release is een
+# Waarom dit bestand bestaat (deze fork, 2026-08-10). Dockerfile.release is een
 # *verpakkings*bestand: het doet `COPY linux/${TARGETARCH}/iron-proxy` en verwacht
 # dus een binair dat de upstream release-pijplijn al heeft neergezet. Een kale
 # `docker build` op een verse checkout van deze fork faalt daarop met
@@ -16,16 +16,24 @@
 #      glibc. De container antwoordt dan met
 #      `exec /usr/local/bin/iron-proxy: no such file or directory` — een melding
 #      die naar een ontbrekend bestand wijst terwijl het bestand er gewoon staat.
-#   2. De Go-versie volgt `go.mod` (1.26.1). Een oudere toolchain vertaalt niet.
+#   2. De Go-versie volgt `go.mod` (1.27.3). Een oudere toolchain vertaalt niet.
+#
+# Beide base-images staan op tag én digest (index-digest, multi-arch) voor
+# reproduceerbare builds: dezelfde git-SHA krijgt op een andere dag niet stil een
+# andere base. `apk add` pint bewust geen pakketversies.
 #
 # Gebruik:
-#   docker build -f Dockerfile.build -t marqed/iron-proxy:$(git rev-parse --short HEAD) .
+#   docker build -f Dockerfile.build -t iron-proxy:$(git rev-parse --short HEAD) .
+#
+# Bouw vanuit een schone checkout: `.dockerignore` houdt `.git` en bijzaken buiten de
+# context, maar niet-gecommitte `.go`-bestanden in de werkmap gaan wél mee.
 #
 # Dockerfile.release blijft ongemoeid — die hoort bij de upstream release-stroom.
-# Dit bestand is een toevoeging, geen wijziging: de Go-code blijft onaangeraakt en
-# daarmee blijft deze fork een fork-tier2 (geforkt en gepind, niet gepatcht).
+# Dit bestand is een toevoeging: de Go-productiecode blijft onaangeraakt. Eigen
+# wijzigingen in de fork zijn dit bestand, `.dockerignore` en twee testbestanden
+# (`internal/dnsguard/zone_forms_test.go`, `internal/proxy/zone_host_test.go`).
 
-FROM golang:1.26.1-alpine AS build
+FROM golang:1.27.3-alpine@sha256:fa3d596898d9f126af7c01d14ee7597bab3f39cccf392ef36b69fe77cd681f18 AS build
 
 # git is nodig voor module-resolutie op sommige afhankelijkheden.
 RUN apk add --no-cache git
@@ -48,17 +56,29 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
       -o /out/iron-proxy \
       ./cmd/...
 
-# De runtime-laag is bewust identiek aan Dockerfile.release, zodat een image uit
-# dit bestand niet stilzwijgend anders is dan een image uit de release-stroom.
-FROM alpine:latest
+# De runtime-laag gebruikt dezelfde base en pakketten als Dockerfile.release, zodat
+# een image uit dit bestand niet stilzwijgend anders is dan een image uit de
+# release-stroom. Drie bewuste verschillen: de base staat ook op digest, het
+# proces draait als niet-root gebruiker (uid 65532), en er is een bouwcontrole.
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 RUN apk add --no-cache ca-certificates openssl
 
+RUN addgroup -S -g 65532 iron && adduser -S -D -H -u 65532 -G iron iron
+
 COPY --from=build /out/iron-proxy /usr/local/bin/iron-proxy
 
-# Bewijst bij het bouwen al dat het binair uitvoerbaar is op deze base. Zonder
-# deze regel ontdek je een dynamisch gelinkt binair pas bij `docker run`.
-RUN /usr/local/bin/iron-proxy --help >/dev/null 2>&1 || \
-    /usr/local/bin/iron-proxy --help 2>&1 | head -1
+# Bouwcontrole: faalt het binair (bijvoorbeeld dynamisch gelinkt, zie kop), dan
+# faalt de build hier en niet pas bij `docker run`. Bewust zonder `||` en zonder
+# pijp, zodat de exitcode die van het binair is.
+RUN /usr/local/bin/iron-proxy --help >/dev/null
 
-ENTRYPOINT ["iron-proxy"]
+# Niet-root. De standaardpoorten van iron-proxy (:53, :80, :443) liggen onder 1024;
+# de uitrol regelt dat (NET_BIND_SERVICE of een poort vanaf 1024).
+USER 65532:65532
+
+# Het image start altijd met --config naar een vast pad. Het pad staat in ENTRYPOINT
+# en niet in CMD, zodat argumenten bij `docker run` het niet weghalen. Ontbreekt
+# het bestand, dan stopt iron-proxy met exit 1 en valt hij niet terug op een
+# config uit alleen IRON_*-variabelen.
+ENTRYPOINT ["/usr/local/bin/iron-proxy", "--config", "/etc/iron-proxy/config.yaml"]

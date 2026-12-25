@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -204,6 +205,31 @@ func TestSecrets_BodySwap(t *testing.T) {
 	require.Contains(t, string(result), "sk-real-openai-key")
 	require.NotContains(t, string(result), "proxy-openai-abc123")
 	require.Contains(t, string(result), `"model": "gpt-4"`)
+}
+
+func TestSecrets_BodySwapAfterAbsentBodySecret(t *testing.T) {
+	// The first body secret's placeholder is not in the request.
+	s := makeSecrets(t, []secretEntry{
+		defaultEntry(func(e *secretEntry) {
+			e.Source = envSource("ANTHROPIC_API_KEY")
+			e.ProxyValue = "proxy-anthropic-xyz789"
+			e.MatchHeaders = nil
+			e.MatchBody = true
+		}),
+		defaultEntry(func(e *secretEntry) {
+			e.MatchHeaders = nil
+			e.MatchBody = true
+		}),
+	})
+
+	req := openaiReq("POST", "/v1/chat")
+	req.Body = transform.NewBufferedBody(io.NopCloser(strings.NewReader(`{"api_key": "proxy-openai-abc123"}`)), 1<<20)
+
+	doTransform(t, s, req)
+
+	result, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	require.Equal(t, `{"api_key": "sk-real-openai-key"}`, string(result))
 }
 
 func TestSecrets_HostMatch(t *testing.T) {
@@ -667,6 +693,93 @@ func TestSecrets_RequireRejectsNoHeaders(t *testing.T) {
 	res, err := s.TransformRequest(context.Background(), &transform.TransformContext{}, req)
 	require.NoError(t, err)
 	require.Equal(t, transform.ActionReject, res.Action)
+}
+
+// callSource counts Get calls so a preflight can prove it never resolves the secret.
+type callSource struct {
+	calls int
+	err   error
+}
+
+func (c *callSource) Name() string { return "counted" }
+func (c *callSource) Get(context.Context) (string, error) {
+	c.calls++
+	if c.err != nil {
+		return "", c.err
+	}
+	return "sk-real-openai-key", nil
+}
+
+type fixedBuilder struct{ src secretSource }
+
+func (b fixedBuilder) Build(yaml.Node) (secretSource, error) { return b.src, nil }
+
+func connectReq() *http.Request {
+	req := httptest.NewRequest(http.MethodConnect, "http://api.openai.com:443", nil)
+	req.Host = "api.openai.com:443"
+	return req
+}
+
+// TestSecrets_RequireTunnelPreflight is the require decision for a CONNECT.
+// Only the MITM tunnel preflight passes, and it does so without resolving the secret.
+func TestSecrets_RequireTunnelPreflight(t *testing.T) {
+	cases := []struct {
+		name      string
+		method    string
+		mode      transform.Mode
+		preflight bool
+		inside    bool
+		inject    bool
+		fail      bool
+		want      transform.TransformAction
+		calls     int
+	}{
+		{name: "mitm preflight", method: http.MethodConnect, mode: transform.ModeMITM, preflight: true, want: transform.ActionContinue, calls: 0},
+		{name: "mitm preflight with unavailable source", method: http.MethodConnect, mode: transform.ModeMITM, preflight: true, fail: true, want: transform.ActionContinue, calls: 0},
+		{name: "mitm preflight with inject", method: http.MethodConnect, mode: transform.ModeMITM, preflight: true, inject: true, want: transform.ActionContinue, calls: 0},
+		{name: "sni-only preflight", method: http.MethodConnect, mode: transform.ModeSNIOnly, preflight: true, want: transform.ActionReject, calls: 1},
+		{name: "direct connect", method: http.MethodConnect, mode: transform.ModeMITM, want: transform.ActionReject, calls: 1},
+		{name: "connect inside the tunnel", method: http.MethodConnect, mode: transform.ModeMITM, inside: true, want: transform.ActionReject, calls: 1},
+		{name: "get inside the tunnel", method: http.MethodGet, mode: transform.ModeMITM, inside: true, want: transform.ActionReject, calls: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := &callSource{}
+			if tc.fail {
+				src.err = fmt.Errorf("unavailable")
+			}
+			entry := secretEntry{
+				Source: yamlNode(t, map[string]string{"type": "env", "var": "OPENAI_API_KEY"}),
+				Rules:  []hostmatch.RuleConfig{{Host: "api.openai.com"}},
+			}
+			if tc.inject {
+				entry.Inject = &injectConfig{Header: "Authorization", Require: true}
+			} else {
+				entry.ProxyValue = "proxy-openai-abc123"
+				entry.MatchHeaders = []string{"Authorization"}
+				entry.Require = true
+			}
+			s, err := newFromConfig(secretsConfig{Secrets: []secretEntry{entry}}, sourceBuilderRegistry{"env": fixedBuilder{src: src}})
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(tc.method, "http://api.openai.com/v1/models", nil)
+			req.Host = "api.openai.com"
+			if tc.method == http.MethodConnect {
+				req = connectReq()
+			}
+			tctx := &transform.TransformContext{Mode: tc.mode, TunnelPreflight: tc.preflight}
+			if tc.inside {
+				tctx.Tunnel = &transform.TunnelInfo{Target: "api.openai.com:443"}
+			}
+			res, err := s.TransformRequest(context.Background(), tctx, req)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, res.Action)
+			require.Equal(t, tc.calls, src.calls)
+			if tc.preflight {
+				require.Empty(t, req.Header.Get("Authorization"))
+			}
+		})
+	}
 }
 
 func TestSecrets_RequireWithBodySwap(t *testing.T) {
@@ -1324,6 +1437,83 @@ func TestReplace_MatchPath_ClearsRawPath(t *testing.T) {
 	require.Empty(t, req.URL.RawPath, "RawPath must be cleared so net/http re-encodes from Path")
 }
 
+func TestReplace_MatchPath_KeepsEncodedSegments(t *testing.T) {
+	cases := []struct {
+		name             string
+		target           string
+		realValue        string
+		wantPath         string
+		wantEscaped      string
+		wantRawPathEmpty bool
+	}{
+		{
+			name:        "encoded slash",
+			target:      "/files/a%2Fb/proxy-tg-token",
+			wantPath:    "/files/a/b/sk-real-openai-key",
+			wantEscaped: "/files/a%2Fb/sk-real-openai-key",
+		},
+		{
+			name:        "encoded slash after token",
+			target:      "/botproxy-tg-token/objects/dir%2Fname.txt",
+			wantPath:    "/botsk-real-openai-key/objects/dir/name.txt",
+			wantEscaped: "/botsk-real-openai-key/objects/dir%2Fname.txt",
+		},
+		{
+			name:        "token used twice",
+			target:      "/proxy-tg-token/a%2Fb/proxy-tg-token",
+			wantPath:    "/sk-real-openai-key/a/b/sk-real-openai-key",
+			wantEscaped: "/sk-real-openai-key/a%2Fb/sk-real-openai-key",
+		},
+		{
+			name:             "percent-encoded proxy token clears RawPath",
+			target:           "/files/a%2Fb/proxy%2Dtg%2Dtoken",
+			wantPath:         "/files/a/b/sk-real-openai-key",
+			wantEscaped:      "/files/a/b/sk-real-openai-key",
+			wantRawPathEmpty: true,
+		},
+		{
+			name:        "real value needing percent-encoding",
+			target:      "/files/a%2Fb/proxy-tg-token",
+			realValue:   "real%val with?query#frag",
+			wantPath:    "/files/a/b/real%val with?query#frag",
+			wantEscaped: "/files/a%2Fb/real%25val%20with%3Fquery%23frag",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var s *Secrets
+			if tc.realValue != "" {
+				reg := sourceBuilderRegistry{
+					"env": &fakeBuilder{secrets: map[string]string{
+						"OPENAI_API_KEY": tc.realValue,
+					}},
+				}
+				var err error
+				s, err = newFromConfig(secretsConfig{Secrets: []secretEntry{telegramReplaceEntry()}}, reg)
+				require.NoError(t, err)
+			} else {
+				s = makeSecrets(t, []secretEntry{telegramReplaceEntry()})
+			}
+
+			req := telegramReq(tc.target)
+			require.NotEmpty(t, req.URL.RawPath, "net/http should keep the encoded form")
+			doTransform(t, s, req)
+
+			require.Equal(t, tc.wantPath, req.URL.Path)
+			require.Equal(t, tc.wantEscaped, req.URL.EscapedPath())
+			unescaped, err := url.PathUnescape(req.URL.EscapedPath())
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPath, unescaped)
+			if tc.wantRawPathEmpty {
+				require.Empty(t, req.URL.RawPath)
+			} else {
+				require.Equal(t, tc.wantEscaped, req.URL.RawPath)
+			}
+			require.NotContains(t, req.URL.RawPath, "proxy-tg-token")
+		})
+	}
+}
+
 func TestReplace_MatchPath_DefaultOff(t *testing.T) {
 	// Without match_path, a proxy_value embedded in the path must be left alone.
 	s := makeSecrets(t, []secretEntry{telegramReplaceEntry(func(e *secretEntry) {
@@ -1505,3 +1695,64 @@ func TestLazy_FailureCachedAcrossRequests(t *testing.T) {
 	require.Equal(t, 1, fr.fetchCalls["MISSING"])
 }
 
+func TestSecrets_BodySwapKeepsBytesBeyondLimit(t *testing.T) {
+	prefix := `{"api_key": "proxy-openai-abc123"`
+	tail := `, "model": "gpt-4"}`
+
+	cases := []struct {
+		name    string
+		entries []secretEntry
+		want    string
+	}{
+		{
+			name: "hit keeps tail",
+			entries: []secretEntry{defaultEntry(func(e *secretEntry) {
+				e.MatchHeaders = nil
+				e.MatchBody = true
+			})},
+			want: `{"api_key": "sk-real-openai-key", "model": "gpt-4"}`,
+		},
+		{
+			name: "miss keeps tail",
+			entries: []secretEntry{defaultEntry(func(e *secretEntry) {
+				e.Source = envSource("ANTHROPIC_API_KEY")
+				e.ProxyValue = "proxy-anthropic-xyz789"
+				e.MatchHeaders = nil
+				e.MatchBody = true
+			})},
+			want: prefix + tail,
+		},
+		{
+			name: "miss then hit keeps tail",
+			entries: []secretEntry{
+				defaultEntry(func(e *secretEntry) {
+					e.Source = envSource("ANTHROPIC_API_KEY")
+					e.ProxyValue = "proxy-anthropic-xyz789"
+					e.MatchHeaders = nil
+					e.MatchBody = true
+				}),
+				defaultEntry(func(e *secretEntry) {
+					e.MatchHeaders = nil
+					e.MatchBody = true
+				}),
+			},
+			want: `{"api_key": "sk-real-openai-key", "model": "gpt-4"}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := makeSecrets(t, tc.entries)
+
+			req := openaiReq("POST", "/v1/chat")
+			req.Body = transform.NewBufferedBody(io.NopCloser(strings.NewReader(prefix+tail)), int64(len(prefix)))
+			req.ContentLength = int64(len(prefix + tail))
+
+			doTransform(t, s, req)
+
+			result, err := io.ReadAll(transform.RequireBufferedBody(req.Body).StreamingReader())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(result))
+		})
+	}
+}

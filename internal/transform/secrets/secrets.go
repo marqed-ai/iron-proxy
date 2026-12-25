@@ -148,8 +148,11 @@ func defaultRegistry(logger *slog.Logger) sourceBuilderRegistry {
 		"control_plane":     newControlPlaneBuilder(logger),
 		"aws_sm":            newAWSSMBuilder(logger),
 		"aws_ssm":           newAWSSSMBuilder(logger),
+		"gcp_sm":            newGCPSMBuilder(logger),
+		"vault_kv":          newVaultKVBuilder(logger),
 		"1password":         newOPBuilder(logger),
 		"1password_connect": newOPConnectBuilder(logger),
+		"tenant_token":      newTenantTokenBuilder(logger),
 	}
 }
 
@@ -212,7 +215,7 @@ func newFromConfig(cfg secretsConfig, registry sourceBuilderRegistry) (*Secrets,
 			return nil, fmt.Errorf("secrets[%d]: %w", i, err)
 		}
 
-		rules, err := hostmatch.CompileRules(entry.Rules, fmt.Sprintf("secrets[%d]", i))
+		rules, err := hostmatch.CompileRulesAllowRequireTLS(entry.Rules, fmt.Sprintf("secrets[%d]", i))
 		if err != nil {
 			return nil, err
 		}
@@ -336,9 +339,19 @@ func (s *Secrets) TransformRequest(ctx context.Context, tctx *transform.Transfor
 	}
 	var swapped, injected []secretRecord
 	var unavailable []string
+	// The MITM tunnel preflight is the synthetic CONNECT from tunnelTransformCheck.
+	// It never carries the proxy token, and the proxy does not send it upstream.
+	// Skip the entry before resolving the secret: an unavailable source must not
+	// reject the preflight, and the real value must not be fetched or injected.
+	// A CONNECT on the direct listener, a CONNECT inside the tunnel, and an
+	// sni-only preflight are not this case. Those still have to present the token.
+	mitmPreflight := tctx.TunnelPreflight && tctx.Mode == transform.ModeMITM
 
 	for _, sec := range s.secrets {
 		if !hostmatch.MatchAnyRule(sec.rules, req) {
+			continue
+		}
+		if mitmPreflight {
 			continue
 		}
 
@@ -559,11 +572,30 @@ func (s *Secrets) swapPath(req *http.Request, sec *resolvedSecret, realValue str
 	if path == "" || !strings.Contains(path, sec.proxyValue) {
 		return ""
 	}
-	req.URL.Path = strings.ReplaceAll(path, sec.proxyValue, realValue)
-	// RawPath is an optional encoded form; clear it so net/http re-derives
-	// the encoding from the new Path.
-	req.URL.RawPath = ""
+	newPath := strings.ReplaceAll(path, sec.proxyValue, realValue)
+	req.URL.RawPath = swapRawPath(req.URL.RawPath, newPath, sec.proxyValue, realValue)
+	req.URL.Path = newPath
 	return "path"
+}
+
+// swapRawPath swaps the proxy value in the encoded form of the path too, so
+// percent-encoded bytes elsewhere in the path (such as "%2F" in an object
+// name) reach the upstream unchanged. It returns "" when the result would not
+// be a valid encoding of newPath, or would match net/http's default encoding
+// anyway; net/http then derives the encoding from Path.
+func swapRawPath(rawPath, newPath, proxyValue, realValue string) string {
+	if rawPath == "" {
+		return ""
+	}
+	escapedReal := (&url.URL{Path: realValue}).EscapedPath()
+	newRawPath := strings.ReplaceAll(rawPath, proxyValue, escapedReal)
+	if decoded, err := url.PathUnescape(newRawPath); err != nil || decoded != newPath {
+		return ""
+	}
+	if newRawPath == (&url.URL{Path: newPath}).EscapedPath() {
+		return ""
+	}
+	return newRawPath
 }
 
 func (s *Secrets) swapBody(req *http.Request, sec *resolvedSecret, realValue string) string {
@@ -577,10 +609,13 @@ func (s *Secrets) swapBody(req *http.Request, sec *resolvedSecret, realValue str
 	}
 
 	if !bytes.Contains(data, []byte(sec.proxyValue)) {
+		// Rewind so the next body-matching secret can read it without dropping
+		// bytes beyond max_request_body_bytes.
+		transform.RequireBufferedBody(req.Body).Reset()
 		return ""
 	}
 
 	replaced := bytes.ReplaceAll(data, []byte(sec.proxyValue), []byte(realValue))
-	req.Body = transform.NewBufferedBodyFromBytes(replaced)
+	transform.RequireBufferedBody(req.Body).ReplaceBuffered(replaced)
 	return "body"
 }
