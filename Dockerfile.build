@@ -77,4 +77,8 @@ RUN /usr/local/bin/iron-proxy --help >/dev/null
 # B2 regelt dat bij de uitrol (NET_BIND_SERVICE of een poort vanaf 1024).
 USER 65532:65532
 
-ENTRYPOINT ["iron-proxy"]
+# Het image start altijd met --config naar een vast pad. Het pad staat in ENTRYPOINT
+# en niet in CMD, zodat argumenten bij `docker run` het niet weghalen. Ontbreekt
+# het bestand, dan stopt iron-proxy met exit 1 en valt hij niet terug op een
+# config uit alleen IRON_*-variabelen.
+ENTRYPOINT ["/usr/local/bin/iron-proxy", "--config", "/etc/iron-proxy/config.yaml"]
